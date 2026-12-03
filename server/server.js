@@ -22,11 +22,50 @@ const {
 const app = express();
 const server = http.createServer(app);
 
+// Allowed frontend origins
+const allowedOrigins = [
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+  "https://ai-trip-planner-green-two.vercel.app",
+  ...(process.env.ALLOWED_ORIGINS || "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+];
+
+// CORS origin validation
+const corsOptions = {
+  origin: (origin, callback) => {
+    // Allow requests without origin (Postman, server-to-server)
+    if (!origin || allowedOrigins.includes(origin)) {
+      return callback(null, true);
+    }
+
+    logger.warn("CORS blocked origin:", { origin });
+    return callback(new Error("Not allowed by CORS"));
+  },
+  credentials: true,
+  methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+  allowedHeaders: [
+    "Content-Type",
+    "Authorization",
+    "X-Requested-With",
+  ],
+  optionsSuccessStatus: 200,
+};
+
+// Apply CORS before other middleware and routes
+app.use(cors(corsOptions));
+app.options(/.*/, cors(corsOptions));
+
+console.log("Allowed Origins:", allowedOrigins);
+
 // Initialize Socket.IO
 const io = socketIo(server, {
   cors: {
-    origin: process.env.CLIENT_URL || "http://localhost:3000",
+    origin: allowedOrigins,
     methods: ["GET", "POST"],
+    credentials: true,
   },
 });
 
@@ -78,25 +117,7 @@ const mapRoutes = require("./routes/maps");
 const aiRoutes = require("./routes/ai");
 const adminRoutes = require("./routes/admin");
 
-// Enhanced CORS configuration
-const corsOptions = {
-  origin: ["http://localhost:3000", "http://127.0.0.1:3000"],
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-  optionsSuccessStatus: 200,
-};
-
-if (process.env.NODE_ENV === "production" && process.env.ALLOWED_ORIGINS) {
-  corsOptions.origin = process.env.ALLOWED_ORIGINS.split(",").map((origin) =>
-    origin.trim()
-  );
-  console.log("Allowed Origins:", corsOptions.origin);
-}
-
-app.use(cors(corsOptions));
-
-// Body parsing middleware with enhanced security
+// Body parsing middleware
 app.use(
   express.json({
     limit: "10mb",
@@ -105,18 +126,18 @@ app.use(
     },
   })
 );
-app.use(express.urlencoded({ extended: true, limit: "10mb" }));
-app.use(cookieParser()); // Parse cookies for refresh tokens
 
-// Trust proxy - enable for both development and production
-// This is required for rate limiting to work properly with X-Forwarded-For headers
+app.use(express.urlencoded({ extended: true, limit: "10mb" }));
+app.use(cookieParser());
+
+// Trust proxy for Render
 app.set("trust proxy", 1);
 
 // Static files with security headers
 app.use(
   "/uploads",
   express.static("uploads", {
-    setHeaders: (res, path) => {
+    setHeaders: (res, filePath) => {
       res.set("X-Content-Type-Options", "nosniff");
       res.set("Cache-Control", "public, max-age=31536000");
     },
@@ -134,7 +155,7 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// API routes with specific rate limiting
+// API routes
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/trips", tripRoutes);
@@ -142,8 +163,10 @@ app.use("/api/maps", mapRoutes);
 app.use("/api/ai", aiRoutes);
 app.use("/api/admin", adminRoutes);
 
-// Enhanced error handling middleware
+// Error logging middleware
 app.use(errorLogger);
+
+// Central error handler
 app.use((err, req, res, next) => {
   const errorId =
     Date.now().toString(36) + Math.random().toString(36).substr(2);
@@ -162,7 +185,6 @@ app.use((err, req, res, next) => {
     user: req.user?.id,
   });
 
-  // Handle specific error types
   if (err.name === "ValidationError") {
     return res.status(400).json({
       success: false,
@@ -204,7 +226,6 @@ app.use((err, req, res, next) => {
     });
   }
 
-  // Default error response
   res.status(err.statusCode || 500).json({
     success: false,
     message:
@@ -223,7 +244,6 @@ if (process.env.NODE_ENV === "production") {
 
 // 404 handler
 app.use("*", (req, res) => {
-  // Return 404 for API routes or if not in production
   if (
     req.originalUrl.startsWith("/api") ||
     process.env.NODE_ENV !== "production"
@@ -241,11 +261,10 @@ app.use("*", (req, res) => {
     });
   }
 
-  // Serve React app for all other routes in production
   res.sendFile(path.resolve(__dirname, "../client/build", "index.html"));
 });
 
-// MongoDB connection with enhanced options
+// MongoDB connection
 const connectDB = async () => {
   try {
     const mongoOptions = {
@@ -255,7 +274,8 @@ const connectDB = async () => {
       bufferCommands: false,
     };
 
-    const mongoURI = process.env.MONGODB_URI_PROD || process.env.MONGODB_URI;
+    const mongoURI =
+      process.env.MONGODB_URI_PROD || process.env.MONGODB_URI;
 
     if (!mongoURI) {
       throw new Error("MongoDB URI not configured");
@@ -269,7 +289,6 @@ const connectDB = async () => {
       readyState: conn.connection.readyState,
     });
 
-    // MongoDB event listeners
     mongoose.connection.on("error", (err) => {
       logger.error("MongoDB connection error:", err);
     });
@@ -287,22 +306,19 @@ const connectDB = async () => {
   }
 };
 
-// Graceful shutdown handling
+// Graceful shutdown
 const gracefulShutdown = async (signal) => {
   logger.info(`Received ${signal}, shutting down gracefully`);
 
   try {
-    // Close server
     server.close(() => {
       logger.info("HTTP server closed");
     });
 
-    // Close Socket.IO
     io.close(() => {
       logger.info("Socket.IO server closed");
     });
 
-    // Close MongoDB connection
     await mongoose.connection.close();
     logger.info("MongoDB connection closed");
 
@@ -313,11 +329,11 @@ const gracefulShutdown = async (signal) => {
   }
 };
 
-// Handle shutdown signals
+// Shutdown signals
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-// Handle uncaught exceptions
+// Uncaught exceptions
 process.on("uncaughtException", (err) => {
   logger.error("Uncaught Exception:", err);
   gracefulShutdown("uncaughtException");
@@ -325,7 +341,7 @@ process.on("uncaughtException", (err) => {
 
 process.on("unhandledRejection", (reason, promise) => {
   logger.error("Unhandled Rejection at:", promise, "reason:", reason);
-  // Only shutdown in production, log in development
+
   if (process.env.NODE_ENV === "production") {
     gracefulShutdown("unhandledRejection");
   }
@@ -336,22 +352,13 @@ const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   try {
-    // Connect to MongoDB (optional for development)
-    try {
-      await connectDB();
-    } catch (mongoError) {
-      logger.warn("MongoDB connection failed:", mongoError.message);
-      if (process.env.NODE_ENV === "production") {
-        throw mongoError; // Fail in production if MongoDB is not available
-      }
-    }
+    await connectDB();
 
-    // Start HTTP server
     server.listen(PORT, () => {
-      console.log(`\n🚀 Server running on http://localhost:${PORT}`);
+      console.log(`\n🚀 Server running on port ${PORT}`);
       console.log(`📊 Environment: ${process.env.NODE_ENV}`);
-      console.log(`🔗 API: http://localhost:${PORT}/api`);
-      console.log(`✅ Health: http://localhost:${PORT}/api/health\n`);
+      console.log(`🔗 API: /api`);
+      console.log(`✅ Health: /api/health\n`);
     });
   } catch (error) {
     logger.error("Failed to start server:", error);
@@ -359,7 +366,6 @@ const startServer = async () => {
   }
 };
 
-// Handle startup
 startServer().catch((error) => {
   logger.error("Startup error:", error);
   process.exit(1);
